@@ -1,4 +1,4 @@
-import { createFileRoute } from "@tanstack/react-router";
+import { createFileRoute, useNavigate } from "@tanstack/react-router";
 import { useEffect, useState, type FormEvent } from "react";
 import { toast } from "sonner";
 import { PageHeader } from "@/components/page-header";
@@ -12,6 +12,7 @@ import { useRole } from "@/lib/role-context";
 import { supabase } from "@/lib/supabase-client";
 import { calcRetailRevenue } from "@/lib/accounting";
 import { fmtNum, fmtUsd } from "@/lib/format";
+import { currentReportWeek, submitWeeklyReport } from "@/lib/weekly-report";
 
 export const Route = createFileRoute("/weekly-report")({
   component: WeeklyReportPage,
@@ -26,8 +27,10 @@ type ProductRow = {
 
 function WeeklyReportPage() {
   const { role, manager } = useRole();
+  const navigate = useNavigate();
   const [saving, setSaving] = useState(false);
   const [products, setProducts] = useState<ProductRow[]>([]);
+  const weekDefaults = currentReportWeek();
 
   useEffect(() => {
     if (role !== "manager" || !manager?.location_id) return;
@@ -70,12 +73,16 @@ function WeeklyReportPage() {
     e.preventDefault();
     const form = e.currentTarget as HTMLFormElement;
     const fd = new FormData(form);
-    const weekStart = String(fd.get("week_start") || "").trim();
-    const weekEnd = String(fd.get("week_end") || "").trim();
+    const weekStart = String(fd.get("week_start") || weekDefaults.start).trim();
+    const weekEnd = String(fd.get("week_end") || weekDefaults.end).trim();
     const observations = String(fd.get("observations") || "").trim();
 
     if (!weekStart || !weekEnd) {
       toast.error("Dates de semaine requises.");
+      return;
+    }
+    if (weekEnd < weekStart) {
+      toast.error("La date de fin doit être après le début.");
       return;
     }
     if (!manager?.id || !manager.location_id) {
@@ -85,129 +92,90 @@ function WeeklyReportPage() {
 
     setSaving(true);
     void (async () => {
-      let retailRevenue = 0;
-      let wholesaleRevenue = 0;
-      const salesRows: {
-        erp_product_id: string;
-        retail_qty: number;
-        wholesale_qty: number;
-        wholesale_unit_price: number;
-        wholesale_amount: number;
-        retail_revenue: number;
-        remaining_stock: number;
-      }[] = [];
+      try {
+        let retailRevenue = 0;
+        let wholesaleRevenue = 0;
+        const sales: {
+          erp_product_id: string;
+          retail_qty: number;
+          wholesale_qty: number;
+          wholesale_unit_price: number;
+        }[] = [];
 
-      for (const product of products) {
-        const retailQty = Number(fd.get(`retail_${product.id}`) || 0);
-        const wholesaleQty = Number(fd.get(`wholesale_qty_${product.id}`) || 0);
-        const wholesaleUnit = Number(fd.get(`wholesale_unit_${product.id}`) || 0);
-        const sold = retailQty + wholesaleQty;
+        for (const product of products) {
+          const retailQty = Number(fd.get(`retail_${product.id}`) || 0);
+          const wholesaleQty = Number(fd.get(`wholesale_qty_${product.id}`) || 0);
+          const wholesaleUnit = Number(fd.get(`wholesale_unit_${product.id}`) || 0);
+          const sold = retailQty + wholesaleQty;
 
-        if (sold <= 0) continue;
+          if (sold <= 0) continue;
 
-        if (sold > product.current_qty) {
-          toast.error(`Stock insuffisant pour ${product.name} (dispo: ${product.current_qty}).`);
-          setSaving(false);
+          if (sold > product.current_qty) {
+            toast.error(`Stock insuffisant pour ${product.name} (dispo: ${product.current_qty}).`);
+            return;
+          }
+
+          if (wholesaleQty > 0 && wholesaleUnit <= 0) {
+            toast.error(`Prix gros requis pour ${product.name}.`);
+            return;
+          }
+
+          retailRevenue += calcRetailRevenue(retailQty, Number(product.selling_price));
+          wholesaleRevenue += wholesaleQty * wholesaleUnit;
+
+          sales.push({
+            erp_product_id: product.id,
+            retail_qty: retailQty,
+            wholesale_qty: wholesaleQty,
+            wholesale_unit_price: wholesaleUnit,
+          });
+        }
+
+        if (sales.length === 0) {
+          toast.error("Remplissez au moins une vente.");
           return;
         }
 
-        const lineRetail = calcRetailRevenue(retailQty, Number(product.selling_price));
-        const lineWholesale = wholesaleQty * wholesaleUnit;
-        retailRevenue += lineRetail;
-        wholesaleRevenue += lineWholesale;
+        const totalRevenue = retailRevenue + wholesaleRevenue;
 
-        salesRows.push({
-          erp_product_id: product.id,
-          retail_qty: retailQty,
-          wholesale_qty: wholesaleQty,
-          wholesale_unit_price: wholesaleUnit,
-          wholesale_amount: lineWholesale,
-          retail_revenue: lineRetail,
-          remaining_stock: product.current_qty - sold,
+        await submitWeeklyReport({
+          managerId: manager.id,
+          locationId: manager.location_id,
+          weekStart,
+          weekEnd,
+          observations,
+          sales,
         });
-      }
 
-      if (salesRows.length === 0) {
-        toast.error("Remplissez au moins une vente.");
+        toast.success(`Rapport envoyé · caisse +${fmtUsd(totalRevenue)}`);
+        form.reset();
+        setProducts((prev) =>
+          prev
+            .map((p) => {
+              const sold = sales.find((r) => r.erp_product_id === p.id);
+              if (!sold) return p;
+              return {
+                ...p,
+                current_qty: p.current_qty - sold.retail_qty - sold.wholesale_qty,
+              };
+            })
+            .filter((p) => p.current_qty > 0),
+        );
+        void navigate({ to: "/" });
+      } catch (error) {
+        toast.error(error instanceof Error ? error.message : "Impossible d'envoyer le rapport");
+      } finally {
         setSaving(false);
-        return;
       }
-
-      const totalRevenue = retailRevenue + wholesaleRevenue;
-      const productsSold = salesRows.reduce((s, r) => s + r.retail_qty + r.wholesale_qty, 0);
-
-      const { data: report, error: reportError } = await supabase
-        .from("manager_reports")
-        .insert({
-          manager_id: manager.id,
-          location_id: manager.location_id,
-          week_start_date: weekStart,
-          week_end_date: weekEnd,
-          products_sold: productsSold,
-          retail_revenue: retailRevenue,
-          wholesale_revenue: wholesaleRevenue,
-          total_revenue: totalRevenue,
-          investment: 0,
-          expenses: 0,
-          salary: 0,
-          rent: 0,
-          observations: observations || null,
-          status: "submitted",
-        })
-        .select("id")
-        .single();
-
-      if (reportError || !report) {
-        toast.error(reportError?.message || "Erreur d'enregistrement");
-        setSaving(false);
-        return;
-      }
-
-      await supabase.from("manager_report_sales").insert(
-        salesRows.map((row) => ({ ...row, report_id: report.id })),
-      );
-
-      for (const row of salesRows) {
-        const { data: existing } = await supabase
-          .from("inventory_stock")
-          .select("id")
-          .eq("erp_product_id", row.erp_product_id)
-          .eq("location_id", manager.location_id)
-          .maybeSingle();
-
-        if (existing?.id) {
-          await supabase.from("inventory_stock").update({ quantity: row.remaining_stock }).eq("id", existing.id);
-        }
-
-        await supabase.from("erp_stock_movements").insert({
-          erp_product_id: row.erp_product_id,
-          location_id: manager.location_id,
-          movement_type: "weekly_stock_update",
-          quantity_change: -(row.retail_qty + row.wholesale_qty),
-          reference_type: "report",
-          reference_id: report.id,
-          notes: `Ventes détail ${row.retail_qty} · gros ${row.wholesale_qty}`,
-        });
-      }
-
-      toast.success(`Rapport envoyé · ${fmtUsd(totalRevenue)}`);
-      form.reset();
-      setProducts((prev) =>
-        prev
-          .map((p) => {
-            const sold = salesRows.find((r) => r.erp_product_id === p.id);
-            if (!sold) return p;
-            return { ...p, current_qty: sold.remaining_stock };
-          })
-          .filter((p) => p.current_qty > 0),
-      );
-      setSaving(false);
     })();
   };
 
   return (
     <div className="mx-auto max-w-5xl space-y-6">
-      <PageHeader title="Rapport hebdomadaire" description="Produits en stock sur votre point de vente" />
+      <PageHeader
+        title="Rapport hebdomadaire"
+        description={`Semaine ${weekDefaults.start} → ${weekDefaults.end} · envoi = démarrage de la caisse + notif admin`}
+      />
 
       <SectionCard title="Ventes de la semaine">
         {products.length === 0 ? (
@@ -219,11 +187,23 @@ function WeeklyReportPage() {
             <div className="grid gap-4 sm:grid-cols-2">
               <div className="space-y-2">
                 <Label htmlFor="week_start">Début</Label>
-                <Input id="week_start" name="week_start" type="date" required />
+                <Input
+                  id="week_start"
+                  name="week_start"
+                  type="date"
+                  defaultValue={weekDefaults.start}
+                  required
+                />
               </div>
               <div className="space-y-2">
                 <Label htmlFor="week_end">Fin</Label>
-                <Input id="week_end" name="week_end" type="date" required />
+                <Input
+                  id="week_end"
+                  name="week_end"
+                  type="date"
+                  defaultValue={weekDefaults.end}
+                  required
+                />
               </div>
             </div>
 

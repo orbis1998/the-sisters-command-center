@@ -102,7 +102,11 @@ export async function loadManagerCash(
     if (cat === "stock_purchase" || cat === "investment") return false;
     return inScope(String(row.date ?? ""));
   });
-  const reports = (reportsResult.data ?? []).filter((row) => inScope(reportDate(row)));
+  // Use created_at (date d'envoi), not week_end_date — sinon un rapport
+  // saisi avec des dates hors semaine courante n'alimente jamais la caisse.
+  const reports = (reportsResult.data ?? []).filter((row) =>
+    inScope(String(row.created_at ?? "").slice(0, 10)),
+  );
   const transfers = (transfersResult.data ?? []).filter((row) =>
     inScope(String(row.date ?? "")),
   );
